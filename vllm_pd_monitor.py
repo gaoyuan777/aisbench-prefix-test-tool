@@ -963,17 +963,31 @@ def discover_session_plots(
     started_at: Optional[datetime],
     stopped_at: Optional[datetime],
 ) -> List[str]:
-    """在本次 monitor 时间窗内找出所有 gsm8k_plot.html（含 warmup 那次实验目录）。"""
+    """在本次 monitor 时间窗内找出所有 gsm8k_plot.html（含 warmup 那次实验目录）。
+
+    目录名（YYYYmmdd_HHMMSS）由节点本地时钟生成，不受共享盘 mtime 偏移影响；
+    因此以**目录名时间戳 >= 本次开始时间**作为主过滤条件。仅按 mtime 时间窗过滤时，
+    NFS 共享盘 mtime 超前（实测约 +57s）会把上一轮实验目录里的图误并入本轮，
+    导致图1/图3 多出一组被标成 "Warmup" 的上一轮全量图。
+    """
     if not perf_dir or not started_at:
         return []
-    start = started_at.timestamp() - 5
-    end = (stopped_at or datetime.now()).timestamp() + 5
+    start_dt = (started_at - timedelta(seconds=2)).replace(microsecond=0)
+    # 结束时间只做上界兜底，并给共享盘 mtime 偏移留足余量
+    end_ts = (stopped_at or datetime.now()).timestamp() + 300
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(perf_dir))))
     if not os.path.isdir(root):
         return []
     found = []
     for ts_name in os.listdir(root):
         if not re.fullmatch(r"\d{8}_\d{6}", ts_name):
+            continue
+        try:
+            dir_dt = datetime.strptime(ts_name, "%Y%m%d_%H%M%S")
+        except ValueError:
+            continue
+        if dir_dt < start_dt:
+            # 本轮开始之前创建的实验目录，属于历史 run，不能并入本次图表
             continue
         perf_root = os.path.join(root, ts_name, "performances")
         if not os.path.isdir(perf_root):
@@ -986,7 +1000,7 @@ def discover_session_plots(
                 mtime = os.path.getmtime(path)
             except OSError:
                 continue
-            if start <= mtime <= end:
+            if mtime <= end_ts:
                 found.append(os.path.abspath(path))
     return sorted(set(found), key=os.path.getmtime)
 
