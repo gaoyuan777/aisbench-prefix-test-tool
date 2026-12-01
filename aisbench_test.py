@@ -33,6 +33,26 @@ api_test_type = "VLLMCustomAPIChatStream"
 api_test_abbr = "vllm-api-stream-chat"
 request_rate = "0"
 dp = 1
+uniform_traffic = False
+
+
+def build_traffic_cfg_line(enabled: bool, rate_value: float) -> str:
+    """生成写入 temp_api.py 的 traffic_cfg 片段（替换模板锚点行）。
+
+    均匀到达 = ais_bench 原生 traffic_cfg：burstiness=0 时发送间隔固定为 1/RPS；
+    ramp_up 起止 RPS 相同，避免走 ramp 曲线。request_rate<=0（如 warmup 阶段）
+    或未开启时返回空串，删除该键以保持 ais_bench 默认行为。
+    """
+    try:
+        rate = float(rate_value)
+    except (TypeError, ValueError):
+        rate = 0.0
+    if not enabled or rate <= 0:
+        return ""
+    return (
+        'traffic_cfg=dict(burstiness=0.0, ramp_up_strategy="linear", '
+        f"ramp_up_start_rps={rate:.6g}, ramp_up_end_rps={rate:.6g}),"
+    )
 
 # config 模板占位符：仍为这些字符串说明用户未修改 config.py
 _TEMPLATE_PLACEHOLDERS = ["/path/to", "your-model-name", "141.xx.xx.xx", "192.168.1.10"]
@@ -74,6 +94,11 @@ def _validate_cli_args(parser, args):
         parser.error(f"--request_rate 必须是数字，收到: {args.request_rate}")
     if request_rate_value < 0:
         parser.error("--request_rate 必须 >= 0")
+
+    # 均匀到达依赖正的目标 RPS：request_rate=0 表示不限速，无法均匀
+    uniform_enabled = bool(args.uniform_traffic or globals().get("UNIFORM_TRAFFIC", False))
+    if uniform_enabled and request_rate_value <= 0:
+        parser.error("--uniform_traffic/UNIFORM_TRAFFIC 需要 --request_rate > 0（均匀到达按 1/RPS 间隔发送）")
 
     # repeat_rate 支持 "50%" 或 "0.5"，必须是 [0,1] 内数字
     try:
@@ -118,6 +143,8 @@ def parse_arguments():
     parser.add_argument("--data_num", type=int, default=8192, help="dataset number")
     parser.add_argument("--concurrency", type=int, default=2048, help="max concurrency")
     parser.add_argument("--request_rate", type=str, default="0", help="request rate")
+    parser.add_argument("--uniform_traffic", action="store_true", default=False,
+                        help="按 1/request_rate 固定间隔均匀发送请求（需 request_rate>0；也可在 config.py 设 UNIFORM_TRAFFIC=True 全局开启）")
     parser.add_argument("--test_type", type=str, default="stream", choices=["text", "stream"], help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
@@ -226,6 +253,9 @@ def save_result(request_rate, npu_num, extra_metrics=None, summarizer="default_p
 def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
     if request_rate_param is None:
         request_rate_param = request_rate
+    # traffic_cfg 按本阶段实际 RPS 生成（warmup 的 request_rate=0 自动落成注释行）
+    traffic_cfg_line = build_traffic_cfg_line(uniform_traffic and not test_accuracy,
+                                              request_rate_param)
     if test_accuracy:
         generation_kwargs = "temperature=0.6,\n\t\t\ttop_p = 0.95"
     else:
@@ -239,6 +269,7 @@ def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
         ("model_name_for_replace", MODEL_NAME),
         ("api_key_for_replace", API_KEY),
         ("rr_for_replace", request_rate_param),
+        ("traffic_cfg=None,  # traffic_cfg_anchor", traffic_cfg_line),
         ("test_type_for_replace", api_test_type),
         ("test_abbr_for_replace", api_test_abbr),
         ("ip_for_replace", HOST_IP),
@@ -448,6 +479,7 @@ if __name__ == '__main__':
     data_num = args.data_num
     concurrency = args.concurrency
     request_rate = args.request_rate
+    uniform_traffic = bool(args.uniform_traffic or globals().get("UNIFORM_TRAFFIC", False))
     test_type = args.test_type
     dataset_path_input = args.dataset
     test_times = args.repeat
@@ -529,6 +561,12 @@ if __name__ == '__main__':
     logging.info(f"number of dataset: {data_num}")
     logging.info(f"concurrency: {concurrency}")
     logging.info(f"request rate: {request_rate}")
+    if uniform_traffic and not test_accuracy:
+        _rps = float(request_rate)
+        logging.info(
+            f"uniform traffic: ON (burstiness=0, 固定间隔 {1.0 / _rps:.6g}s ≈ {_rps:.6g} RPS)；"
+            "warmup 阶段仍不限速"
+        )
     logging.info(f"test type: {test_type}")
     logging.info(f"test_times: {test_times}")
     logging.info(f"v3.1 enable_think: {enable_think}")

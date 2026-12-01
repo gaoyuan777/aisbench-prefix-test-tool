@@ -24,6 +24,10 @@ API_KEY = ""
 # warmup 阶段始终固定 default_perf（数据量太小无法形成稳态窗口），此处只控制全量阶段
 DEFAULT_PERFORMANCE_TEST = "stable_stage"
 
+# 均匀到达：True 且 --request_rate>0 时，按固定间隔 1/RPS 发送请求（burstiness=0），
+# 避免默认的突发/成簇到达；命令行 --uniform_traffic 可临时开启，二者取或
+UNIFORM_TRAFFIC = False
+
 # aisbench 输出保存路径（可被 --output_dir 覆盖）
 OUTPUT_DIR = "./outputs/default"
 

@@ -9,6 +9,7 @@ models = [
         model="model_name_for_replace",
         api_key="api_key_for_replace",
         request_rate=rr_for_replace,
+        traffic_cfg=None,  # traffic_cfg_anchor
         retry=2,
         host_ip="ip_for_replace",
         host_port=port_for_replace,
