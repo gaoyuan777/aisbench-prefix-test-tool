@@ -5,6 +5,7 @@ __pycache__/
 # 运行时生成的临时文件
 temp_api.py
 tmp/
+temp/
 
 # 测试产物
 outputs/

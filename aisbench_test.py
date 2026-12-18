@@ -29,6 +29,7 @@ WARMUP_SUMMARIZER = "default_perf"
 # main 块注入变量的模块级默认值（保证函数可独立调用/单测）
 test_accuracy = False
 enable_think = False
+accuracy_dataset = "gsm8k"
 api_test_type = "VLLMCustomAPIChatStream"
 api_test_abbr = "vllm-api-stream-chat"
 request_rate = "0"
@@ -95,10 +96,7 @@ def _validate_cli_args(parser, args):
     if request_rate_value < 0:
         parser.error("--request_rate 必须 >= 0")
 
-    # 均匀到达依赖正的目标 RPS：request_rate=0 表示不限速，无法均匀
-    uniform_enabled = bool(args.uniform_traffic or globals().get("UNIFORM_TRAFFIC", False))
-    if uniform_enabled and request_rate_value <= 0:
-        parser.error("--uniform_traffic/UNIFORM_TRAFFIC 需要 --request_rate > 0（均匀到达按 1/RPS 间隔发送）")
+    # 均匀到达依赖正的目标 RPS；request_rate=0 表示不限速，主流程会自动关闭均匀到达
 
     # repeat_rate 支持 "50%" 或 "0.5"，必须是 [0,1] 内数字
     try:
@@ -118,6 +116,16 @@ def _validate_cli_args(parser, args):
     if args.test_accuracy and args.repeat > 1:
         parser.error("--test_accuracy 与 --repeat>1 暂不兼容：精度测试无性能日志，无法按轮落盘；请去掉 --repeat")
 
+    # --accuracy_dataset 仅用于精度测试；GPQA diamond 使用工具内置题库，不接受外部 GSM8K 数据集
+    if args.accuracy_dataset != "gsm8k" and not args.test_accuracy:
+        parser.error("--accuracy_dataset 仅在 --test_accuracy 时生效")
+    use_gpqa_accuracy = args.test_accuracy and args.accuracy_dataset == "gpqa_diamond"
+    if use_gpqa_accuracy:
+        if args.dataset != "none":
+            parser.error("--accuracy_dataset gpqa_diamond 使用内置题库，不能同时指定 --dataset")
+        if args.prefix_test:
+            parser.error("--accuracy_dataset gpqa_diamond 不支持 --prefix_test（精度测试不分 warmup/全量阶段）")
+
     # prefix_cache + prefix_test 需要工具生成的前缀数据集，不能同时指定外部 --dataset
     if args.dataset_type == "prefix_cache" and args.prefix_test and args.dataset != "none":
         parser.error(
@@ -126,7 +134,7 @@ def _validate_cli_args(parser, args):
         )
 
     # 前缀预算：repeat_rate<1 时前缀后还需 3 个唯一 token，剩余长度必须为正
-    if args.dataset_type == "prefix_cache" and repeat_rate_value < 1:
+    if not use_gpqa_accuracy and args.dataset_type == "prefix_cache" and repeat_rate_value < 1:
         prefix_len = int(args.input_len * repeat_rate_value)
         if args.input_len <= prefix_len + 3:
             parser.error(
@@ -144,14 +152,16 @@ def parse_arguments():
     parser.add_argument("--concurrency", type=int, default=2048, help="max concurrency")
     parser.add_argument("--request_rate", type=str, default="0", help="request rate")
     parser.add_argument("--uniform_traffic", action="store_true", default=False,
-                        help="按 1/request_rate 固定间隔均匀发送请求（需 request_rate>0；也可在 config.py 设 UNIFORM_TRAFFIC=True 全局开启）")
+                        help="按 1/request_rate 固定间隔均匀发送请求（request_rate=0 时自动关闭；也可在 config.py 设 UNIFORM_TRAFFIC=True 全局开启）")
     parser.add_argument("--test_type", type=str, default="stream", choices=["text", "stream"], help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
     parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
+    parser.add_argument("--accuracy_dataset", type=str, default="gsm8k", choices=["gsm8k", "gpqa_diamond"],
+                        help="accuracy test dataset (gsm8k or gpqa_diamond; requires --test_accuracy)")
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
-    parser.add_argument("--dataset_type", type=str, default="normal", choices=["normal", "prefix_cache"], help="normal or prefix_cache")
+    parser.add_argument("--dataset_type", type=str, default="prefix_cache", choices=["normal", "prefix_cache"], help="normal or prefix_cache")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
@@ -177,6 +187,20 @@ def symlink_force(target, link_name):
             os.symlink(target, link_name)
         else:
             raise e
+
+def prepare_gpqa_dataset():
+    """将项目内置的 GPQA diamond 题库软链到 AISBench 数据集目录。"""
+    source_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpqa")
+    source_file = os.path.join(source_dir, "gpqa_diamond.csv")
+    if not os.path.isfile(source_file):
+        logging.error(
+            f"未找到内置 GPQA 题库：{source_file}；"
+            "请确认已完整 git clone（gpqa/gpqa_diamond.csv 应随仓库提供）"
+        )
+        sys.exit(1)
+    target_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gpqa")
+    os.makedirs(target_dir, exist_ok=True)
+    symlink_force(source_file, os.path.join(target_dir, "gpqa_diamond.csv"))
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
                          length_mean=None, length_std=None, length_min=None, length_max=None):
@@ -224,7 +248,11 @@ def generate_aisbench_command(summarizer):
     work_dir = shlex.quote(str(OUTPUT_DIR))
     summarizer_arg = shlex.quote(str(summarizer))
     if test_accuracy:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {work_dir} --dump-eval-details"
+        if accuracy_dataset == "gpqa_diamond":
+            accuracy_datasets = "gpqa_gen_0_shot_cot_chat_prompt"
+        else:
+            accuracy_datasets = "gsm8k_gen_0_shot_cot_str_perf"
+        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets {accuracy_datasets} --work-dir {work_dir} --dump-eval-details"
     else:
         ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {summarizer_arg} --work-dir {work_dir} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
     return ais_bench_cmd
@@ -485,6 +513,8 @@ if __name__ == '__main__':
     test_times = args.repeat
     enable_think = args.enable_think
     test_accuracy = args.test_accuracy
+    accuracy_dataset = args.accuracy_dataset
+    use_gpqa_accuracy = test_accuracy and accuracy_dataset == "gpqa_diamond"
     npu_num = args.npu_num
     prefix_num = args.prefix_num
     repeat_rate = parse_prefix_ratio(args.repeat_rate)
@@ -516,10 +546,16 @@ if __name__ == '__main__':
     logging.info("aisbench.log has been cleared for this run.")
     logging.info("aisbench_all.log separator added for this run.")
 
+    # request_rate=0 表示不限速，此时均匀到达无法按 1/RPS 发送：自动关闭而不是报错。
+    # 同时覆盖命令行 --uniform_traffic 和 config.py 的 UNIFORM_TRAFFIC=True。
+    if uniform_traffic and float(request_rate) <= 0:
+        logging.warning("request_rate=0（不限速），已自动关闭 uniform_traffic/UNIFORM_TRAFFIC 均匀到达")
+        uniform_traffic = False
+
     # 启动前快速校验 config：模板占位符 / 路径存在性（无网络依赖）
     _check_config_placeholder("MODEL_PATH", MODEL_PATH)
-    if dataset_path_input == "none":
-        # 仅在工具自动生成数据集时才用到 DATASET_PATH；外部 --dataset 场景不应因其未改而退出
+    if dataset_path_input == "none" and not use_gpqa_accuracy:
+        # 仅在工具自动生成数据集时才用到 DATASET_PATH；外部 --dataset / GPQA 内置题库场景不应因其未改而退出
         _check_config_placeholder("DATASET_PATH", DATASET_PATH)
     _check_config_placeholder("WORK_PATH", WORK_PATH)
     if not os.path.exists(MODEL_PATH):
@@ -561,7 +597,7 @@ if __name__ == '__main__':
     logging.info(f"number of dataset: {data_num}")
     logging.info(f"concurrency: {concurrency}")
     logging.info(f"request rate: {request_rate}")
-    if uniform_traffic and not test_accuracy:
+    if uniform_traffic and not test_accuracy and float(request_rate) > 0:
         _rps = float(request_rate)
         logging.info(
             f"uniform traffic: ON (burstiness=0, 固定间隔 {1.0 / _rps:.6g}s ≈ {_rps:.6g} RPS)；"
@@ -571,6 +607,7 @@ if __name__ == '__main__':
     logging.info(f"test_times: {test_times}")
     logging.info(f"v3.1 enable_think: {enable_think}")
     logging.info(f"accuracy test: {test_accuracy}")
+    logging.info(f"accuracy dataset: {accuracy_dataset}")
     logging.info(f"npu numbers: {npu_num}")
     logging.info(f"prefix numbers: {prefix_num}")
     logging.info(f"dataset repeat rate: {repeat_rate}")
@@ -591,7 +628,10 @@ if __name__ == '__main__':
         api_test_type = "VLLMCustomAPIChatStream"
         api_test_abbr = "vllm-api-stream-chat"
 
-    if dataset_path_input == "none":
+    src_file_prefix, src_file_data = "", ""
+    if use_gpqa_accuracy:
+        logging.info("[信息] GPQA diamond 精度测试使用项目内置题库，无需生成性能测试数据集")
+    elif dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
                                                               length_mean, length_std, length_min, length_max)
     else:
@@ -603,19 +643,21 @@ if __name__ == '__main__':
         src_file_prefix = ""
 
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
-
-    # 判断 aisbench 的 gsm8k 文件夹是否存在在
-    if not os.path.exists(dst_dir):
-        logging.info("dataset work path not exist. creating.")
-        os.makedirs(dst_dir)
-        logging.info("dataset work path created.")
-    # 判断 aisbench 的 gsm8k 文件夹是否存在在 train.jsonl 文件
-    train_dataset = os.path.join(dst_dir, "train.jsonl")
-    if not os.path.exists(train_dataset):
-        logging.info("train dataset not exist. creating.")
-        file = open(train_dataset, 'w')
-        file.close()
-        logging.info("train dataset created.")    
+    if use_gpqa_accuracy:
+        prepare_gpqa_dataset()
+    else:
+        # 判断 aisbench 的 gsm8k 文件夹是否存在在
+        if not os.path.exists(dst_dir):
+            logging.info("dataset work path not exist. creating.")
+            os.makedirs(dst_dir)
+            logging.info("dataset work path created.")
+        # 判断 aisbench 的 gsm8k 文件夹是否存在在 train.jsonl 文件
+        train_dataset = os.path.join(dst_dir, "train.jsonl")
+        if not os.path.exists(train_dataset):
+            logging.info("train dataset not exist. creating.")
+            file = open(train_dataset, 'w')
+            file.close()
+            logging.info("train dataset created.")
     
     # summarizer 策略：warmup 阶段固定 default_perf（数据量过小无法形成稳态窗口），全量阶段用配置值
     logging.info(f"summarizer strategy: warmup -> {WARMUP_SUMMARIZER} (fixed), full dataset -> {DEFAULT_PERFORMANCE_TEST} (config)")
@@ -695,7 +737,12 @@ if __name__ == '__main__':
     try:
         # 执行命令
         per_round_saved = False
-        if dataset_type == "prefix_cache":
+        if use_gpqa_accuracy:
+            logging.info("[开始] GPQA diamond 精度测试")
+            modify_aisbench_api(concurrency, str(output_len))
+            run_aisbench(generate_aisbench_command(DEFAULT_PERFORMANCE_TEST), "full_dataset")
+            logging.info("[完成] GPQA diamond 精度测试完成，结果保存在 aisbench_result.csv")
+        elif dataset_type == "prefix_cache":
             # 前缀数据集测试
             if prefix_test:
                 if not POD_INFO:
